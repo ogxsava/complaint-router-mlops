@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: complaint-router
+
+resources:
+  - namespace.yml
+  - database.yml
+  - api.yml
+
+# The workflow replaces this tag with the API version that it releases
+images:
+  - name: complaint-router
+    newTag: "local"
+
+# Created from a local file that is not in Git, see database.env.example
+secretGenerator:
+  - name: database
+    envs:
+      - database.env

@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Complaint Router</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f4f5f3,#161816);--card:light-dark(#fff,#1f221f);--ink:light-dark(#1b211d,#e9ece9);--soft:light-dark(#5a645d,#a3ada6);--line:light-dark(#dde1dc,#343a35);--main:light-dark(#1d6146,#63c49a);--on:light-dark(#fff,#0d1f17);--pick:light-dark(#e7f1ec,#263a31);--bad:light-dark(#a52a22,#f0958d)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+header{display:flex;justify-content:space-between;align-items:baseline;gap:16px;padding:16px 24px;background:var(--card);border-bottom:1px solid var(--line)}
+h1{font-size:20px;margin:0}h2{font-size:16px;margin:0 0 12px}
+main{max-width:1080px;margin:0 auto;padding:24px;display:grid;gap:24px}
+.soft{color:var(--soft);font-size:14px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);background:var(--card);border:1px solid var(--line);border-radius:8px;margin:0}
+.stats div{padding:12px 16px}.stats div+div{border-left:1px solid var(--line)}
+dt{color:var(--soft);font-size:14px}dd{margin:0;font-size:26px;font-weight:600;font-variant-numeric:tabular-nums}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px}
+textarea,select{width:100%;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+button{font:inherit;cursor:pointer}
+.act{background:var(--main);color:var(--on);border:0;border-radius:6px;padding:8px 16px;font-weight:600}
+.act:disabled{opacity:.6;cursor:wait}
+:focus-visible{outline:2px solid var(--main);outline-offset:2px}
+.line{display:flex;gap:12px;align-items:center;margin-top:12px;flex-wrap:wrap}
+.review{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);padding:0;min-height:320px}
+.queue{border-right:1px solid var(--line);padding:16px 0}.queue h2{padding:0 16px}
+.queue ul{list-style:none;margin:0;padding:0;max-height:420px;overflow:auto}
+.queue button{display:block;width:100%;text-align:left;background:none;color:inherit;border:0;border-top:1px solid var(--line);padding:10px 16px}
+.queue button[aria-current=true]{background:var(--pick)}
+.queue span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.detail{padding:16px}.detail p{white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto}
+.bar{display:grid;grid-template-columns:140px 1fr 44px;gap:12px;align-items:center;font-size:14px;margin-bottom:6px}
+.bar i{display:block;height:8px;border-radius:4px;background:var(--main)}
+.bar b{text-align:right;font-weight:500;font-variant-numeric:tabular-nums}
+label{display:block;margin:16px 0 4px;font-size:14px}
+.line select{flex:1;min-width:180px;width:auto}
+[role=status]{min-height:24px;margin:8px 0 0}.bad{color:var(--bad)}
+@media(max-width:720px){main{padding:16px}.stats{grid-template-columns:1fr 1fr}.stats div:nth-child(3){border-left:0}.review{grid-template-columns:1fr}.queue{border-right:0;border-bottom:1px solid var(--line)}}
+</style>
+</head>
+<body>
+<header><h1>Complaint Router</h1><span class="soft" id="version"></span></header>
+<main>
+<dl class="stats">
+<div><dt>Received</dt><dd id="received">0</dd></div>
+<div><dt>Routed automatically</dt><dd id="routed_automatically">0</dd></div>
+<div><dt>Waiting for review</dt><dd id="waiting_for_review">0</dd></div>
+<div><dt>Corrected</dt><dd id="corrected">0</dd></div>
+</dl>
+<section>
+<form id="new">
+<h2><label for="text" style="margin:0;font-size:16px">New complaint</label></h2>
+<textarea id="text" rows="3" minlength="10" maxlength="20000" required placeholder="A collector keeps calling me about a debt that is not mine."></textarea>
+<div class="line"><button class="act">Route complaint</button></div>
+<div role="status" id="result"></div>
+</form>
+</section>
+<section class="review">
+<div class="queue"><h2>Waiting for review</h2><ul id="queue"></ul></div>
+<div class="detail" id="detail"></div>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const pretty = s => (s[0].toUpperCase() + s.slice(1)).replaceAll("_", " ");
+const percent = n => Math.round(n * 100) + "%";
+let departments = [], current = null;
+
+async function api(path, body) {
+  const options = body && {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+  const response = await fetch(path, options);
+  if (!response.ok) throw new Error(response.status === 422 ? "Write between 10 and 20,000 characters." : "The server couldn't handle this. Try again.");
+  return response.json();
+}
+function say(id, text, bad = false) { $(id).textContent = text; $(id).className = bad ? "bad" : ""; }
+function el(tag, text, props = {}) { const e = Object.assign(document.createElement(tag), props); if (text != null) e.textContent = text; return e; }
+
+async function refresh() {
+  const [stats, waiting] = await Promise.all([api("stats"), api("complaints?waiting=true")]);
+  for (const [key, value] of Object.entries(stats)) $(key).textContent = value;
+  $("queue").replaceChildren(...waiting.map(c => {
+    const button = el("button", null, {type: "button", onclick: () => show(c)});
+    button.dataset.id = c.id;
+    button.append(el("span", c.text), el("span", `${pretty(c.predicted_department)}, ${percent(c.confidence)}`, {className: "soft"}));
+    const item = el("li"); item.append(button); return item;
+  }));
+  const keep = waiting.find(c => c.id === current) || waiting[0];
+  keep ? show(keep) : $("detail").replaceChildren(el("h2", "All caught up"), el("p", "Complaints with low confidence will appear here.", {className: "soft"}));
+}
+function show(c) {
+  current = c.id;
+  document.querySelectorAll("#queue button").forEach(b => b.setAttribute("aria-current", b.dataset.id === c.id));
+  const bars = c.suggestions.map(s => {
+    const row = el("div", null, {className: "bar"}), track = el("span"), fill = el("i");
+    fill.style.width = percent(s.confidence); track.append(fill);
+    row.append(el("span", pretty(s.department)), track, el("b", percent(s.confidence))); return row;
+  });
+  const select = el("select", null, {id: "department"});
+  departments.forEach(d => select.add(new Option(pretty(d), d)));
+  select.value = c.predicted_department;
+  const button = el("button", "Confirm department", {className: "act", type: "button"});
+  const status = el("div", "", {id: "saved"}); status.setAttribute("role", "status");
+  button.onclick = async () => {
+    button.disabled = true;
+    try { await api("feedback", {complaint_id: c.id, department: select.value}); await refresh(); }
+    catch (e) { say("saved", e.message, true); button.disabled = false; }
+  };
+  const line = el("div", null, {className: "line", style: "margin-top:0"}); line.append(select, button);
+  $("detail").replaceChildren(el("h2", "Complaint"), el("p", c.text), el("h2", "Suggested departments"), ...bars, el("label", "Send to", {htmlFor: "department"}), line, status);
+}
+$("new").onsubmit = async event => {
+  event.preventDefault();
+  const button = event.submitter || event.target.querySelector("button"); button.disabled = true;
+  try {
+    const c = await api("predict", {text: $("text").value});
+    say("result", c.routed_automatically ? `Sent to ${pretty(c.predicted_department)} (${percent(c.confidence)} confidence).` : `Needs review. Best guess: ${pretty(c.predicted_department)} (${percent(c.confidence)} confidence).`);
+    if (!c.routed_automatically) current = c.id;
+    $("text").value = ""; await refresh();
+  } catch (e) { say("result", e.message, true); }
+  button.disabled = false;
+};
+(async () => {
+  try {
+    const [names, ready] = await Promise.all([api("departments"), api("ready")]);
+    departments = names; $("version").textContent = "API " + ready.api_version + " · Model " + ready.model_version;
+    await refresh();
+  } catch (e) { say("result", e.message, true); }
+})();
+</script>
+</body>
+</html>

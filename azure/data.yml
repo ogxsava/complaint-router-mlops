@@ -1,0 +1,20 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
+type: command
+display_name: complaint-router-data
+experiment_name: complaint-router
+description: Download one version of the complaints into Azure storage
+
+compute: azureml:cli-created-machine
+code: ../src
+environment: file:environment.yml
+command: python -m complaint_router.download --version ${{inputs.version}} --out ${{outputs.raw}}
+
+# automation/pipeline.py sets the version, and registers the result as a data asset when the
+# job has succeeded. Azure would also register the output of a failed download.
+inputs:
+  version: "1"
+
+outputs:
+  raw:
+    type: uri_folder
+    mode: upload

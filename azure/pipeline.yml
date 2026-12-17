@@ -1,0 +1,110 @@
+$schema: https://azuremlschemas.azureedge.net/latest/pipelineJob.schema.json
+type: pipeline
+display_name: complaint-router-training
+experiment_name: complaint-router
+description: Train the complaint classifier and compare it with the current model
+
+settings:
+  default_compute: azureml:cli-created-machine
+
+inputs:
+  # Newer data: register a new version of complaints-raw and change the number here
+  raw:
+    type: uri_folder
+    path: azureml:complaints-raw:1
+  train_start: "2015-01-01"
+  # Train on older complaints, test on the ones from this date
+  split_date: "2026-01-01"
+  # Chosen on complaints from August to October 2024
+  max_per_class: 40000
+  alpha: 1.0
+  min_macro_f1: 0.70
+  # The new model must beat this one on the same test set
+  current_model:
+    type: custom_model
+    path: azureml:complaint-router@latest
+
+outputs:
+  prepared:
+    type: uri_folder
+    mode: upload
+    name: complaints-prepared
+  # Registered only when the whole pipeline succeeds
+  model:
+    type: custom_model
+    mode: upload
+    name: complaint-router
+
+jobs:
+  prepare:
+    type: command
+    display_name: Prepare data
+    code: ../src
+    environment: file:environment.yml
+    command: >-
+      python -m complaint_router.prepare
+      --raw ${{inputs.raw}}
+      --out ${{outputs.prepared}}
+      --train-start ${{inputs.train_start}}
+      --split-date ${{inputs.split_date}}
+      --max-per-class ${{inputs.max_per_class}}
+    inputs:
+      raw:
+        type: uri_folder
+        path: ${{parent.inputs.raw}}
+        mode: download
+      train_start: ${{parent.inputs.train_start}}
+      split_date: ${{parent.inputs.split_date}}
+      max_per_class: ${{parent.inputs.max_per_class}}
+    outputs:
+      prepared: ${{parent.outputs.prepared}}
+
+  train:
+    type: command
+    display_name: Train model
+    code: ../src
+    environment: file:environment.yml
+    command: >-
+      python -m complaint_router.train
+      --data ${{inputs.prepared}}
+      --out ${{outputs.candidate}}
+      --alpha ${{inputs.alpha}}
+    inputs:
+      prepared:
+        type: uri_folder
+        path: ${{parent.jobs.prepare.outputs.prepared}}
+        mode: download
+      alpha: ${{parent.inputs.alpha}}
+    outputs:
+      candidate:
+        type: uri_folder
+        mode: upload
+
+  quality_gate:
+    type: command
+    display_name: Quality gate
+    code: ../src
+    environment: file:environment.yml
+    command: >-
+      python -m complaint_router.quality_gate
+      --candidate ${{inputs.candidate}}
+      --out ${{outputs.model}}
+      --min-macro-f1 ${{inputs.min_macro_f1}}
+      --current ${{inputs.current_model}}
+      --data ${{inputs.prepared}}
+    inputs:
+      current_model:
+        type: custom_model
+        path: ${{parent.inputs.current_model}}
+        mode: download
+      prepared:
+        type: uri_folder
+        path: ${{parent.jobs.prepare.outputs.prepared}}
+        mode: download
+      candidate:
+        type: uri_folder
+        path: ${{parent.jobs.train.outputs.candidate}}
+        mode: download
+      min_macro_f1: ${{parent.inputs.min_macro_f1}}
+    outputs:
+      model: ${{parent.outputs.model}}

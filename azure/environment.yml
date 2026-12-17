@@ -1,0 +1,5 @@
+$schema: https://azuremlschemas.azureedge.net/latest/environment.schema.json
+name: complaint-router
+description: Same package versions as uv.lock
+build:
+  path: environment

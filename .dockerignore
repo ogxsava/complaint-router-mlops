@@ -1,0 +1,7 @@
+*
+!pyproject.toml
+!uv.lock
+!src
+!outputs/model.joblib
+**/__pycache__
+**/*.egg-info

@@ -1,0 +1,171 @@
+name: Train and deploy
+
+# Check -> data -> train -> build and test -> deploy. Steps that are not needed are skipped.
+# A pull request only builds and tests the application, on GitHub's own machines.
+on:
+  pull_request:
+    paths: &paths
+      - .github/workflows/mlops.yml
+      - Dockerfile
+      - automation/**
+      - azure/**
+      - k8s/**
+      - pyproject.toml
+      - src/**
+      - uv.lock
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Train a model, even if nothing changed
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Never update the cluster from two runs at the same time
+concurrency:
+  group: mlops-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  AZURE_SUBSCRIPTION: MCT STUDENT
+  AZURE_GROUP: mlops-backup
+  AZURE_WORKSPACE: savchuk-vladyslav-ml
+
+jobs:
+  check:
+    name: Check what changed
+    if: github.event_name != 'pull_request'
+    runs-on: [self-hosted, laptop]
+    timeout-minutes: 10
+    outputs:
+      new_data: ${{ steps.check.outputs.new_data }}
+      train: ${{ steps.check.outputs.train }}
+      api_changed: ${{ steps.check.outputs.api_changed }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        run: python automation/pipeline.py check ${{ inputs.force && '--force' || '' }}
+
+  data:
+    name: Register new data
+    needs: check
+    if: needs.check.outputs.new_data == 'true'
+    runs-on: [self-hosted, laptop]
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - run: python -u automation/pipeline.py data
+
+  train:
+    name: Train in Azure ML
+    needs: [check, data]
+    if: ${{ !failure() && !cancelled() && needs.check.outputs.train == 'true' }}
+    runs-on: [self-hosted, laptop]
+    timeout-minutes: 120
+    permissions:
+      contents: write # to release the model
+    outputs:
+      model_version: ${{ steps.train.outputs.model_version }}
+    steps:
+      - *checkout
+      - id: train
+        run: python -u automation/pipeline.py train
+
+  build:
+    name: Build and test the API
+    needs: [check, train]
+    if: >-
+      ${{ !failure() && !cancelled() && (github.event_name == 'pull_request'
+      || needs.check.outputs.api_changed == 'true' || needs.train.outputs.model_version != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # to tag the API version
+      packages: write
+    outputs:
+      api: ${{ steps.version.outputs.api }}
+      model: ${{ steps.version.outputs.model }}
+      image: ${{ steps.publish.outputs.image }}
+    steps:
+      - *checkout
+
+      - name: Choose the versions
+        id: version
+        run: python3 automation/pipeline.py version
+
+      - name: Get the model from its release
+        run: gh release download "model-v${{ steps.version.outputs.model }}" --pattern model.joblib --dir outputs
+
+      - name: Build the image
+        run: |
+          api=${{ steps.version.outputs.api }} model=${{ steps.version.outputs.model }}
+          docker build --provenance=false --build-arg MODEL_VERSION=$model --build-arg API_VERSION=$api \
+            --label org.opencontainers.image.version=$api \
+            --label org.opencontainers.image.revision=$GITHUB_SHA -t complaint-router:$api .
+
+      - name: Start a temporary Kubernetes cluster
+        run: |
+          kind create cluster --wait 120s
+          kind load docker-image complaint-router:${{ steps.version.outputs.api }}
+
+      - name: Deploy to the temporary cluster
+        run: |
+          echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)" > k8s/database.env
+          sed -i 's/newTag: ".*"/newTag: "${{ steps.version.outputs.api }}"/' k8s/kustomization.yml
+          kubectl apply -k k8s
+          kubectl rollout status statefulset/database -n complaint-router --timeout=180s
+          kubectl rollout status deployment/api -n complaint-router --timeout=180s
+          kubectl get pods -n complaint-router
+
+      - name: Test the deployed application
+        run: |
+          kubectl run smoke-test -i --rm --quiet -n complaint-router --restart=Never \
+            --image=complaint-router:${{ steps.version.outputs.api }} -- python - \
+            ${{ steps.version.outputs.model }} ${{ steps.version.outputs.api }} < k8s/smoke_test.py
+
+      - name: Show what went wrong
+        if: failure()
+        run: |
+          kubectl describe pods -n complaint-router
+          kubectl logs -n complaint-router -l app=api --tail=50
+
+      - name: Publish the tested image and tag the version
+        id: publish
+        if: github.event_name != 'pull_request'
+        run: |
+          api=${{ steps.version.outputs.api }} model=${{ steps.version.outputs.model }}
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag complaint-router:$api $image:$api
+          docker push $image:$api
+          gh release create v$api --target "$GITHUB_SHA" --title "API $api" \
+            --notes "API $api with model version $model. Image: \`$image:$api\`"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "Published \`$image:$api\` with model version $model" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Update the local cluster
+    needs: build
+    if: ${{ !failure() && !cancelled() && needs.build.outputs.image != '' }}
+    runs-on: [self-hosted, laptop]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    environment: local-kubernetes
+    steps:
+      - *checkout
+      - run: >-
+          python -u automation/pipeline.py deploy
+          --image ${{ needs.build.outputs.image }}
+          --api ${{ needs.build.outputs.api }}
+          --model ${{ needs.build.outputs.model }}
